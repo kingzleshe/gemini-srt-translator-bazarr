@@ -26,10 +26,11 @@ class ModelPolicyTests(unittest.TestCase):
         self.assertEqual(queue_policy.select_model(MODELS, {FALLBACK}, prefer_fallback=True), PRIMARY)
         self.assertIsNone(queue_policy.select_model(MODELS, {PRIMARY, FALLBACK}))
 
-    def test_provider_retry_backs_off_then_hands_over_to_fallback(self):
+    def test_provider_retry_tries_fallback_at_once_then_backs_off(self):
+        for count in range(5):
+            self.assertEqual(queue_policy.provider_retry_decision(count, 0, fallback_available=True).state, "fallback")
         delays = [queue_policy.provider_retry_decision(count, 0).retry_at for count in range(4)]
         self.assertEqual(delays, [300, 900, 1800, 3600])
-        self.assertEqual(queue_policy.provider_retry_decision(4, 0, fallback_available=True).state, "fallback")
         self.assertEqual(queue_policy.provider_retry_decision(4, 0).state, "failed")
 
 
@@ -59,6 +60,20 @@ class ExhaustedTranslatorRetryTests(unittest.TestCase):
         with self.assertRaises(translation.ProviderUnavailableError):
             self.run_with_output("Model is still overloaded after 3 attempts. Aborting. Last error: 503")
 
+    def test_dropped_connection_that_stopped_gst_is_deferred(self):
+        with self.assertRaises(translation.ProviderUnavailableError):
+            self.run_with_output(
+                "Stopping script due to reaching 3 consecutive errors to prevent API quota waste. "
+                "Last error: Server disconnected without sending a response."
+            )
+
+    def test_server_error_that_stopped_gst_is_deferred(self):
+        with self.assertRaises(translation.ProviderUnavailableError):
+            self.run_with_output(
+                "Stopping script due to reaching 3 consecutive errors to prevent API quota waste. "
+                "Last error: 500 INTERNAL. {'error': {'code': 500, 'message': 'Internal error encountered.'}}"
+            )
+
 
 class ModelFallbackQueueTests(unittest.TestCase):
     def setUp(self):
@@ -79,14 +94,14 @@ class ModelFallbackQueueTests(unittest.TestCase):
         os.utime(path, (mtime, mtime))
         return path.stem
 
-    def process(self, execute, now):
+    def process(self, execute, now, models=MODELS):
         with patch("gst_worker.queue.time.time", return_value=now):
-            return self.jobs.process_once(execute, now=now, models=MODELS)
+            return self.jobs.process_once(execute, now=now, models=models)
 
     def job(self, state, job_id):
         return json.loads((Path(self.queue_dir) / state / f"{job_id}.json").read_text(encoding="utf-8"))
 
-    def test_primary_outage_backs_off_then_finishes_on_fallback(self):
+    def test_primary_outage_continues_on_fallback_at_once(self):
         job_id = self.enqueue("movie")
         used = []
 
@@ -96,20 +111,50 @@ class ModelFallbackQueueTests(unittest.TestCase):
                 raise translation.ProviderUnavailableError("503 UNAVAILABLE")
             return "translated"
 
-        now = 1000
-        for delay in (300, 900, 1800, 3600):
-            self.assertTrue(self.process(execute, now))
-            self.assertEqual(self.job("deferred", job_id)["retry_at"], now + delay)
-            now += delay
-        self.assertTrue(self.process(execute, now))
-        self.assertTrue(self.job("pending", job_id)["use_fallback_model"])
-        self.assertTrue(self.process(execute, now))
+        self.assertTrue(self.process(execute, 1000))
+        pending = self.job("pending", job_id)
+        self.assertTrue(pending["use_fallback_model"])
+        self.assertNotIn("retry_at", pending)
+        self.assertTrue(self.process(execute, 1000))
 
-        self.assertEqual(used, [PRIMARY] * 5 + [FALLBACK])
+        self.assertEqual(used, [PRIMARY, FALLBACK])
         done = self.job("done", job_id)
         self.assertEqual(done["gst_model"], FALLBACK)
         for field in ("use_fallback_model", "provider_retry_count", "last_error"):
             self.assertNotIn(field, done)
+
+    def test_outage_on_both_models_backs_off_and_restarts_each_round_on_primary(self):
+        job_id = self.enqueue("movie")
+        used = []
+
+        def execute(job, update_status):
+            used.append(job["gst_model"])
+            raise translation.ProviderUnavailableError("503 UNAVAILABLE")
+
+        now = 1000
+        for retry, delay in enumerate((300, 900, 1800, 3600), start=1):
+            self.assertTrue(self.process(execute, now))
+            self.assertTrue(self.process(execute, now))
+            deferred = self.job("deferred", job_id)
+            self.assertEqual((deferred["retry_at"], deferred["provider_retry_count"]), (now + delay, retry))
+            self.assertNotIn("use_fallback_model", deferred)
+            now += delay
+        self.assertTrue(self.process(execute, now))
+        self.assertTrue(self.process(execute, now))
+
+        self.assertEqual(used, [PRIMARY, FALLBACK] * 5)
+        self.assertTrue((Path(self.queue_dir) / "failed" / f"{job_id}.json").exists())
+
+    def test_fallback_handoff_keeps_the_job_ahead_of_later_jobs(self):
+        first = self.enqueue("first", mtime=100)
+        self.enqueue("second", mtime=200)
+        execute = Mock(side_effect=[translation.ProviderUnavailableError("503"), "translated"])
+
+        self.assertTrue(self.process(execute, 1000))
+        self.assertTrue(self.process(execute, 1000))
+
+        self.assertEqual([call.args[0]["job_id"] for call in execute.call_args_list], [first, first])
+        self.assertEqual(execute.call_args.args[0]["gst_model"], FALLBACK)
 
     def test_fallback_outage_fails_without_another_cycle(self):
         job_id = self.enqueue("movie")
@@ -126,13 +171,14 @@ class ModelFallbackQueueTests(unittest.TestCase):
         first = self.enqueue("first", mtime=100)
         second = self.enqueue("second", mtime=200)
         execute = Mock(side_effect=[translation.ProviderUnavailableError("503"), "translated", "translated"])
+        primary_only = (PRIMARY,)
 
-        self.assertTrue(self.process(execute, 1000))
-        self.assertFalse(self.process(execute, 1299))
+        self.assertTrue(self.process(execute, 1000, primary_only))
+        self.assertFalse(self.process(execute, 1299, primary_only))
         self.assertEqual(execute.call_count, 1)
 
-        self.assertTrue(self.process(execute, 1300))
-        self.assertTrue(self.process(execute, 1300))
+        self.assertTrue(self.process(execute, 1300, primary_only))
+        self.assertTrue(self.process(execute, 1300, primary_only))
         self.assertEqual([call.args[0]["job_id"] for call in execute.call_args_list], [first, second, first])
 
     def test_daily_quota_moves_work_to_fallback_until_both_models_are_exhausted(self):

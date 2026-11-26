@@ -12,12 +12,16 @@ class RetryDecision:
     retry_count: int | None = None
 
 def provider_retry_decision(retry_count: int, now: float, fallback_available: bool = False) -> RetryDecision:
-    """Back off on the current model, then hand the job to the fallback model once."""
+    """Try the fallback model at once; back off only after every usable model was unavailable.
+
+    `fallback_available` means this round has not tried the fallback yet. Each
+    delayed retry starts a new round on the primary model.
+    """
+    if fallback_available:
+        return RetryDecision("fallback")
     next_count = retry_count + 1
     if next_count <= len(PROVIDER_RETRY_DELAYS):
         return RetryDecision("deferred", now + PROVIDER_RETRY_DELAYS[next_count - 1], next_count)
-    if fallback_available:
-        return RetryDecision("fallback")
     return RetryDecision("failed")
 
 def daily_quota_retry_at(now: float) -> float:

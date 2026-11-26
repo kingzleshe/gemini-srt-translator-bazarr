@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,14 @@ def _move_job(source: Path, destination: Path, error: str | None = None) -> None
         error_path.unlink(missing_ok=True)
     else:
         error_path.write_text(error, encoding="utf-8")
+
+
+def _short_reason(exc: Exception) -> str:
+    """The provider's last error, already redacted, short enough for one log line."""
+    text = str(exc)
+    index = text.lower().rfind("last error:")
+    reason = text[index:] if index >= 0 else text.splitlines()[-1] if text else type(exc).__name__
+    return " ".join(reason.split())[:240]
 
 
 def _reset_retry(job: dict[str, Any]) -> None:
@@ -353,11 +362,14 @@ class JobQueue:
         processing_path = self.queue_dir / "processing" / job_path.name
         try:
             _move_job(job_path, processing_path)
+            claimed_mtime = processing_path.stat().st_mtime
         except FileNotFoundError:
             return False
 
         started = time.monotonic()
         error = None
+        # Pending order is file age: a job continuing on another model keeps its place.
+        keep_queue_position = False
         try:
             job = json.loads(processing_path.read_text(encoding="utf-8"))
             model = select_model(
@@ -396,6 +408,7 @@ class JobQueue:
             if paused and remaining:
                 # Quota is per model: keep the checkpoint and continue on a model that still has quota.
                 destination = self.queue_dir / "pending" / processing_path.name
+                keep_queue_position = True
                 logging.warning("Job %s: daily Gemini quota exhausted for %s until %s; continuing on %s.",
                                 processing_path.stem, model,
                                 datetime.fromtimestamp(retry_at, timezone.utc).isoformat(), remaining[0])
@@ -418,21 +431,27 @@ class JobQueue:
                 and models[1] not in model_quota_pauses(str(self.queue_dir))
             )
             decision = provider_retry_decision(int(job.get("provider_retry_count") or 0), time.time(), fallback_available)
+            reason = _short_reason(exc)
             if decision.state == "fallback":
+                # Each model has its own capacity: try the fallback now instead of
+                # holding the queue while the primary model recovers.
                 job.pop("retry_at", None)
                 job.pop("deferred_reason", None)
                 job["use_fallback_model"] = True
                 job["last_error"] = str(exc)
                 _write_job(processing_path, job)
                 destination = self.queue_dir / "pending" / processing_path.name
+                keep_queue_position = True
                 logging.warning(
-                    "Gemini %s remained unavailable after %s delayed retries; job %s continues on fallback model %s",
-                    job.get("gst_model"), len(PROVIDER_RETRY_DELAYS), processing_path.name, models[1],
+                    "Gemini %s unavailable; job %s continues on fallback model %s. %s",
+                    job.get("gst_model"), processing_path.name, models[1], reason,
                 )
             elif decision.state == "deferred":
                 retry_count = decision.retry_count or 0
                 failure_time = time.time()
                 retry_at = decision.retry_at or failure_time
+                # The next round starts again on the primary model.
+                job.pop("use_fallback_model", None)
                 job["provider_retry_count"] = retry_count
                 job["retry_at"] = retry_at
                 job["deferred_reason"] = "provider-unavailable"
@@ -441,19 +460,22 @@ class JobQueue:
                 destination = self.queue_dir / "deferred" / processing_path.name
                 error = str(exc)
                 logging.warning(
-                    "Gemini unavailable; job %s deferred until %s (retry %s/%s)",
+                    "Gemini unavailable (%s); job %s deferred until %s (retry %s/%s). %s",
+                    job.get("gst_model"),
                     processing_path.name,
                     datetime.fromtimestamp(retry_at, timezone.utc).isoformat(),
                     retry_count,
                     len(PROVIDER_RETRY_DELAYS),
+                    reason,
                 )
             else:
                 destination = self.queue_dir / "failed" / processing_path.name
                 error = str(exc)
                 logging.error(
-                    "Gemini remained unavailable after %s delayed retries; job %s failed",
+                    "Gemini remained unavailable after %s delayed retries; job %s failed. %s",
                     len(PROVIDER_RETRY_DELAYS),
                     processing_path.name,
+                    reason,
                 )
         except Exception as exc:
             destination = self.queue_dir / "failed" / processing_path.name
@@ -462,4 +484,6 @@ class JobQueue:
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         _move_job(processing_path, destination, error)
+        if keep_queue_position:
+            os.utime(destination, (claimed_mtime, claimed_mtime))
         return True

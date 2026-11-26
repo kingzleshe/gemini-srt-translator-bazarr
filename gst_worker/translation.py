@@ -124,21 +124,37 @@ def _is_daily_quota_error(output: str) -> bool:
     )
 
 
+PROVIDER_UNAVAILABLE_MARKERS = (
+    # Overload and short-term rate limits.
+    "503 unavailable",
+    "code': 503",
+    '"code": 503',
+    "currently experiencing high demand",
+    "model is overloaded",
+    "429 resource_exhausted",
+    "code': 429",
+    '"code": 429',
+    # Server-side failures that clear on a later attempt.
+    "500 internal",
+    "code': 500",
+    '"code": 500',
+    "502 bad gateway",
+    "504 deadline_exceeded",
+    "code': 504",
+    '"code": 504',
+    # Dropped connections between gst and Gemini.
+    "server disconnected without sending a response",
+    "remoteprotocolerror",
+    "connection reset by peer",
+    "connection aborted",
+    "readtimeout",
+    "the read operation timed out",
+)
+
+
 def _is_provider_unavailable(output: str) -> bool:
     lowered = output.lower()
-    return any(
-        marker in lowered
-        for marker in (
-            "503 unavailable",
-            "code': 503",
-            '"code": 503',
-            "currently experiencing high demand",
-            "model is overloaded",
-            "429 resource_exhausted",
-            "code': 429",
-            '"code": 429',
-        )
-    )
+    return any(marker in lowered for marker in PROVIDER_UNAVAILABLE_MARKERS)
 
 
 def _last_gst_error(output: str) -> str:

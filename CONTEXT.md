@@ -29,8 +29,9 @@ to a model that still has quota lifts it.
 
 **Fallback model**:
 An optional second Gemini model that continues a translation job from its
-checkpoint when the primary model stays unavailable through every delayed retry
-or has exhausted its own daily quota.
+checkpoint as soon as the primary model is unavailable or has exhausted its own
+daily quota. Delayed retries begin only once both models are unavailable, and
+each delayed retry starts again on the primary model.
 
 **Queue lifecycle**:
 The rules that move a translation job through the job queue, including settling,

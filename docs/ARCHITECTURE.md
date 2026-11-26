@@ -136,7 +136,8 @@ switching to a model that still has quota lifts it.
 
 The queue adds runtime fields: `gst_model` is the model chosen for the latest
 translation attempt, and `use_fallback_model` marks a job handed to the fallback
-model after a provider outage. A manual retry clears the retry fields.
+model after a provider outage in the current retry round. A manual retry clears
+the retry fields.
 
 ## Translation Flow
 
@@ -146,13 +147,18 @@ model after a provider outage. A manual retry clears the retry fields.
 4. The worker executes `gst translate` with the model the queue chose for this
    attempt: the primary `gst_model`, or `gst_fallback_model` when the job was
    handed over or the primary model's daily quota is exhausted.
-5. A Gemini `503` moves the job to `deferred` for 5, 15, 30, then 60 minutes.
-   This includes `gst` stopping at its own consecutive-error limit when the last
-   error was a `503`, because an outage outlasts its short internal retries.
-   While a job waits out an outage, no other job starts, so a queue of jobs does
-   not spend daily quota on the same errors. After four delayed retries the job
-   moves to the fallback model once, resuming from its checkpoint; without a
-   fallback, or when the fallback is also unavailable, it moves to `failed`.
+5. A provider outage is a Gemini `503`, a short-term `429`, a transient server
+   error (`500`, `502`, `504`), or a dropped connection such as "Server
+   disconnected without sending a response". This includes `gst` stopping at
+   its own consecutive-error limit when the last error was an outage, because
+   an outage outlasts its short internal retries. On an outage the job
+   continues at once on the fallback model, resuming from its checkpoint and
+   keeping its place in the queue. When the fallback is also unavailable (or
+   none is configured), the job moves to `deferred` for 5, 15, 30, then 60
+   minutes, and each delayed retry starts again on the primary model. While a
+   job waits out an outage, no other job starts, so a queue of jobs does not
+   spend daily quota on the same errors. After the last delayed retry fails on
+   every model, the job moves to `failed`.
    If `gst` stops at its retry limit on any other last error, such as invalid
    content, the job fails immediately without queue retries so nested retries do
    not multiply provider requests. The worker log retains a redacted failure
