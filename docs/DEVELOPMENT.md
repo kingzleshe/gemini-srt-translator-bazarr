@@ -3,8 +3,8 @@
 ## Local Setup
 
 Use [uv](https://docs.astral.sh/uv/) for local dependency management. The
-checked-in lockfile selects Python 3.14 for parity with the Docker image; the
-application supports Python 3.12 through 3.14.
+checked-in `.python-version` selects Python 3.15 for parity with the Docker
+image; the application supports Python 3.12 through 3.15.
 
 ```bash
 uv sync --locked
