@@ -136,8 +136,11 @@ switching to a model that still has quota lifts it.
 
 The queue adds runtime fields: `gst_model` is the model chosen for the latest
 translation attempt, and `use_fallback_model` marks a job handed to the fallback
-model after a provider outage in the current retry round. A manual retry clears
-the retry fields.
+model after a provider outage in the current retry round, or chosen after the
+primary model returned unusable output. `content_tried_models` lists the models
+that returned unusable output in the current round, and `content_retry_count`
+counts the delayed retries for unusable output. A manual retry clears the retry
+fields.
 
 ## Translation Flow
 
@@ -159,10 +162,20 @@ the retry fields.
    job waits out an outage, no other job starts, so a queue of jobs does not
    spend daily quota on the same errors. After the last delayed retry fails on
    every model, the job moves to `failed`.
-   If `gst` stops at its retry limit on any other last error, such as invalid
-   content, the job fails immediately without queue retries so nested retries do
-   not multiply provider requests. The worker log retains a redacted failure
-   diagnostic even if the failed job is cancelled.
+   If `gst` stops at its retry limit on unusable output instead (an empty or
+   missing line, a line-count mismatch, malformed JSON, a blocked batch), the
+   worker first reruns `gst` once with `gst_retry_batch_size`, resuming from the
+   checkpoint. If that also stops, the job continues at once on a configured
+   model that has not rejected this content in the current round, keeping its
+   place in the queue. Once every usable model has rejected it, the job moves to
+   `deferred` for 30 minutes, 2 hours, then 6 hours, and each delayed retry
+   starts again on the primary model. Unlike an outage, this wait does not hold
+   other jobs, because the problem is specific to this subtitle. After the last
+   delayed retry the job moves to `failed`. The bounded ladder keeps a bad
+   subtitle from spending unlimited quota. A configuration error at the retry
+   limit (an invalid or expired API key, a denied permission, an unknown model)
+   fails at once, because no retry can fix it. The worker log retains a
+   redacted failure diagnostic even if the failed job is cancelled.
 6. A daily quota `429` pauses that model for 24 hours. If another configured
    model still has quota, the job returns to `pending` and continues on it.
    Once every configured model is exhausted, the job and waiting jobs move to

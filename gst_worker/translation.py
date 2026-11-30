@@ -22,6 +22,10 @@ class DailyQuotaExceededError(RuntimeError):
     """Gemini's per-model daily quota is exhausted."""
 
 
+class UnusableOutputError(RuntimeError):
+    """gst stopped at its retry limit on unusable model output; another model or a later attempt may succeed."""
+
+
 def build_gst_command(
     input_srt: str,
     output_srt: str,
@@ -155,6 +159,26 @@ PROVIDER_UNAVAILABLE_MARKERS = (
 def _is_provider_unavailable(output: str) -> bool:
     lowered = output.lower()
     return any(marker in lowered for marker in PROVIDER_UNAVAILABLE_MARKERS)
+
+
+# Errors no automatic retry can fix: the settings must change first.
+CONFIGURATION_ERROR_MARKERS = (
+    "api_key_invalid",
+    "api key not valid",
+    "api key expired",
+    "permission_denied",
+    "code': 403",
+    '"code": 403',
+    "404 not_found",
+    "code': 404",
+    '"code": 404',
+    "is not found for api version",
+)
+
+
+def _is_configuration_error(output: str) -> bool:
+    lowered = output.lower()
+    return any(marker in lowered for marker in CONFIGURATION_ERROR_MARKERS)
 
 
 def _last_gst_error(output: str) -> str:
@@ -315,14 +339,31 @@ def run_translation(job: dict[str, Any], description: str, settings: dict[str, A
             and "consecutive errors" in result_output.lower()
         )
         if exhausted:
+            last_error = _last_gst_error(result_output)
             # An outage outlasts gst's short internal retries; the queue backs off instead.
-            # Any other last error (for example invalid content) still fails immediately.
-            if overload_exhausted or _is_provider_unavailable(_last_gst_error(result_output)):
+            if overload_exhausted or _is_provider_unavailable(last_error):
                 raise ProviderUnavailableError(failure)
-            raise RuntimeError(
-                "Translation stopped at the upstream retry limit; automatic queue retries disabled. "
-                "Retry manually after checking the provider error or model settings. " + failure
-            )
+            if _is_configuration_error(last_error):
+                raise RuntimeError(
+                    "Translation stopped at the upstream retry limit on a configuration error; "
+                    "check the API key and model settings, then retry. " + failure
+                )
+            # Unusable output (empty or missing lines, malformed JSON, a blocked
+            # batch) often clears with a smaller batch; try that once here, then
+            # let the queue switch models or retry later.
+            if 0 < retry_batch_size < command_batch_size:
+                logging.warning(
+                    "gst stopped on unusable output with batch size %s; retrying with batch size %s. %s",
+                    command_batch_size,
+                    retry_batch_size,
+                    failure,
+                )
+                files.discard_untrusted_retry()
+                command_settings = dict(settings)
+                command_settings["gst_batch_size"] = retry_batch_size
+                command_batch_size = retry_batch_size
+                continue
+            raise UnusableOutputError(failure)
         if _is_provider_unavailable(result_output):
             raise ProviderUnavailableError(failure)
         if (

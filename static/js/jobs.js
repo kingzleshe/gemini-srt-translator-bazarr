@@ -32,6 +32,7 @@ function metaLine(job, state) {
     if (job.deferred_reason) parts.push(h("span", { text: job.deferred_reason }));
   }
   if (job.provider_retry_count) parts.push(h("span", { text: `Provider retries: ${job.provider_retry_count}` }));
+  if (job.content_retry_count) parts.push(h("span", { text: `Output retries: ${job.content_retry_count}` }));
   if (state === "done" && job.output_path) parts.push(h("span", { text: `Wrote ${basename(job.output_path)}` }));
   if (job.created_at) parts.push(h("span", {}, "Queued ", h("span", { dataset: { rel: job.created_at } })));
   return parts.length ? h("div", { class: "job-meta" }, parts) : null;

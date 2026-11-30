@@ -33,6 +33,13 @@ checkpoint as soon as the primary model is unavailable or has exhausted its own
 daily quota. Delayed retries begin only once both models are unavailable, and
 each delayed retry starts again on the primary model.
 
+**Unusable output**:
+A model response that `gst` cannot use, such as an empty or missing line, a
+line-count mismatch, or malformed JSON, repeated until `gst` stops at its
+consecutive-error limit. The job retries automatically with a smaller batch,
+then on the other configured model, then after delays. It fails only after
+every delayed retry has also returned unusable output.
+
 **Queue lifecycle**:
 The rules that move a translation job through the job queue, including settling,
 recovery, retries, quota pauses, and terminal outcomes.

@@ -540,7 +540,7 @@ class TestWorkerQueueTests(unittest.TestCase):
 
             self.assertEqual(run.call_count, 1)
 
-    def test_exhausted_translator_retries_fail_without_queue_restarts(self):
+    def test_exhausted_translator_retries_defer_without_immediate_queue_restarts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "Movie.en.srt"
@@ -551,16 +551,18 @@ class TestWorkerQueueTests(unittest.TestCase):
             result = type("Result", (), {"returncode": 130, "stdout":
                 "Stopping script due to reaching 3 consecutive errors to prevent API quota waste. "
                 "Last error: Expected 300 lines, got 307. key=test-private-key", "stderr": ""})()
-            settings = {"gemini_api_key": "test-private-key"}
+            settings = {"gemini_api_key": "test-private-key", "gst_retry_batch_size": 0}
             with patch("gst_worker.translation.subprocess.run", return_value=result) as run:
-                with self.assertLogs(level="ERROR") as logs:
+                with self.assertLogs(level="WARNING") as logs:
                     queue.process_once(lambda job, update: gst_translation.run_translation(
                         job, "", settings))
-                self.assertTrue((queue.queue_dir / "failed" / "exhausted.json").exists())
-                self.assertFalse(queue.process_once(lambda job, update: self.fail("Unexpected retry"), now=time.time() + 10000))
+                deferred = queue.queue_dir / "deferred" / "exhausted.json"
+                self.assertTrue(deferred.exists())
+                self.assertFalse(queue.process_once(lambda job, update: self.fail("Unexpected retry")))
             self.assertEqual(run.call_count, 1)
             self.assertIn("Expected 300 lines, got 307", "\n".join(logs.output))
             self.assertNotIn("test-private-key", "\n".join(logs.output))
+            self.assertNotIn("test-private-key", deferred.read_text(encoding="utf-8"))
 
 
     def test_run_translation_does_not_retry_daily_quota_exhaustion(self):

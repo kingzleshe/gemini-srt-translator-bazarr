@@ -3,6 +3,9 @@ from dataclasses import dataclass
 from typing import Collection
 
 PROVIDER_RETRY_DELAYS = (300, 900, 1800, 3600)
+# Content errors are usually model nondeterminism on one batch; give each round
+# room to differ while bounding the requests a bad subtitle can spend.
+CONTENT_RETRY_DELAYS = (1800, 7200, 21600)
 DAILY_QUOTA_PAUSE_SECONDS = 86_400
 
 @dataclass(frozen=True)
@@ -10,6 +13,7 @@ class RetryDecision:
     state: str
     retry_at: float | None = None
     retry_count: int | None = None
+    model: str | None = None
 
 def provider_retry_decision(retry_count: int, now: float, fallback_available: bool = False) -> RetryDecision:
     """Try the fallback model at once; back off only after every usable model was unavailable.
@@ -22,6 +26,26 @@ def provider_retry_decision(retry_count: int, now: float, fallback_available: bo
     next_count = retry_count + 1
     if next_count <= len(PROVIDER_RETRY_DELAYS):
         return RetryDecision("deferred", now + PROVIDER_RETRY_DELAYS[next_count - 1], next_count)
+    return RetryDecision("failed")
+
+def content_retry_decision(
+    retry_count: int,
+    now: float,
+    models: tuple[str, ...],
+    tried: Collection[str],
+    paused: Collection[str] = (),
+) -> RetryDecision:
+    """Switch to an untried model at once; back off only after every usable model rejected the content.
+
+    `tried` holds the models that already stopped on a content error in this
+    round. Each delayed retry starts a new round on the primary model.
+    """
+    for model in models:
+        if model not in tried and model not in paused:
+            return RetryDecision("switch-model", model=model)
+    next_count = retry_count + 1
+    if next_count <= len(CONTENT_RETRY_DELAYS):
+        return RetryDecision("deferred", now + CONTENT_RETRY_DELAYS[next_count - 1], next_count)
     return RetryDecision("failed")
 
 def daily_quota_retry_at(now: float) -> float:

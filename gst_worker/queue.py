@@ -11,9 +11,16 @@ from typing import Any, Callable
 
 from .config import enabled_target_languages
 from .subtitles import target_output_path
-from .translation import DailyQuotaExceededError, ProviderUnavailableError
+from .translation import DailyQuotaExceededError, ProviderUnavailableError, UnusableOutputError
 from .translation_attempt import DEFAULT_ATTEMPT
-from .queue_policy import PROVIDER_RETRY_DELAYS, daily_quota_retry_at, provider_retry_decision, select_model
+from .queue_policy import (
+    CONTENT_RETRY_DELAYS,
+    PROVIDER_RETRY_DELAYS,
+    content_retry_decision,
+    daily_quota_retry_at,
+    provider_retry_decision,
+    select_model,
+)
 
 
 QUEUE_STATES = ("pending", "processing", "deferred", "done", "failed")
@@ -44,7 +51,10 @@ def _short_reason(exc: Exception) -> str:
 
 
 def _reset_retry(job: dict[str, Any]) -> None:
-    for key in ("provider_retry_count", "retry_at", "deferred_reason", "last_error", "use_fallback_model"):
+    for key in (
+        "provider_retry_count", "content_retry_count", "content_tried_models",
+        "retry_at", "deferred_reason", "last_error", "use_fallback_model",
+    ):
         job.pop(key, None)
 
 
@@ -452,6 +462,7 @@ class JobQueue:
                 retry_at = decision.retry_at or failure_time
                 # The next round starts again on the primary model.
                 job.pop("use_fallback_model", None)
+                job.pop("content_tried_models", None)
                 job["provider_retry_count"] = retry_count
                 job["retry_at"] = retry_at
                 job["deferred_reason"] = "provider-unavailable"
@@ -477,6 +488,65 @@ class JobQueue:
                     processing_path.name,
                     reason,
                 )
+        except UnusableOutputError as exc:
+            reason = _short_reason(exc)
+            model = str(job.get("gst_model") or "")
+            tried = [str(name) for name in job.get("content_tried_models") or [] if name]
+            if model and model not in tried:
+                tried.append(model)
+            decision = content_retry_decision(
+                int(job.get("content_retry_count") or 0),
+                time.time(),
+                models,
+                tried,
+                model_quota_pauses(str(self.queue_dir)),
+            )
+            job.pop("retry_at", None)
+            job.pop("deferred_reason", None)
+            job["last_error"] = str(exc)
+            if decision.state == "switch-model":
+                # Models fail on different lines: continue from the checkpoint on one
+                # that has not rejected this content yet, keeping the queue position.
+                job["content_tried_models"] = tried
+                if len(models) > 1 and decision.model == models[1]:
+                    job["use_fallback_model"] = True
+                else:
+                    job.pop("use_fallback_model", None)
+                _write_job(processing_path, job)
+                destination = self.queue_dir / "pending" / processing_path.name
+                keep_queue_position = True
+                logging.warning("Job %s: %s returned unusable output; continuing on %s. %s",
+                                processing_path.stem, model, decision.model, reason)
+            elif decision.state == "deferred":
+                retry_count = decision.retry_count or 0
+                retry_at = decision.retry_at or time.time()
+                # The next round starts again on the primary model. Other jobs keep
+                # running: unusable output is specific to this subtitle.
+                job.pop("content_tried_models", None)
+                job.pop("use_fallback_model", None)
+                job["content_retry_count"] = retry_count
+                job["retry_at"] = retry_at
+                job["deferred_reason"] = "unusable-output"
+                _write_job(processing_path, job)
+                destination = self.queue_dir / "deferred" / processing_path.name
+                error = str(exc)
+                logging.warning(
+                    "Job %s: every model returned unusable output; deferred until %s (retry %s/%s). %s",
+                    processing_path.stem,
+                    datetime.fromtimestamp(retry_at, timezone.utc).isoformat(),
+                    retry_count,
+                    len(CONTENT_RETRY_DELAYS),
+                    reason,
+                )
+            else:
+                _write_job(processing_path, job)
+                destination = self.queue_dir / "failed" / processing_path.name
+                error = (
+                    f"Every configured model still returned unusable output after {len(CONTENT_RETRY_DELAYS)} "
+                    f"delayed retries; check the source subtitle near the reported line. {exc}"
+                )
+                logging.error("Job %s failed: unusable output after %s delayed retries. %s",
+                              processing_path.stem, len(CONTENT_RETRY_DELAYS), reason)
         except Exception as exc:
             destination = self.queue_dir / "failed" / processing_path.name
             error = str(exc)

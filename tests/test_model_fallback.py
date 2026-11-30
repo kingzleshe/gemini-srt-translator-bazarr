@@ -33,28 +33,61 @@ class ModelPolicyTests(unittest.TestCase):
         self.assertEqual(delays, [300, 900, 1800, 3600])
         self.assertEqual(queue_policy.provider_retry_decision(4, 0).state, "failed")
 
+    def test_content_retry_switches_to_untried_models_then_backs_off(self):
+        decide = queue_policy.content_retry_decision
+        self.assertEqual(decide(0, 0, MODELS, [FALLBACK]), queue_policy.RetryDecision("switch-model", model=PRIMARY))
+        self.assertEqual(decide(0, 0, MODELS, [PRIMARY]).model, FALLBACK)
+        self.assertEqual(decide(0, 0, MODELS, [PRIMARY], paused={FALLBACK}).state, "deferred")
+        delays = [decide(count, 0, MODELS, MODELS).retry_at for count in range(3)]
+        self.assertEqual(delays, [1800, 7200, 21600])
+        self.assertEqual(decide(3, 0, MODELS, MODELS).state, "failed")
+        self.assertEqual(decide(3, 0, (PRIMARY,), [PRIMARY]).state, "failed")
+
 
 class ExhaustedTranslatorRetryTests(unittest.TestCase):
-    def run_with_output(self, stdout):
+    def run_with_output(self, stdout, retry_batch_size=0):
         with tempfile.TemporaryDirectory() as tmp:
             subtitle = Path(tmp) / "Movie.en.srt"
             subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
             result = type("Result", (), {"returncode": 130, "stdout": stdout, "stderr": ""})()
-            with patch("gst_worker.translation.subprocess.run", return_value=result):
-                translation.run_translation(
-                    {"subtitle_path": str(subtitle), "output_path": str(Path(tmp) / "Movie.zh.srt"), "target_code": "zh"},
-                    "",
-                    {"gst_batch_size": 500, "gst_retry_batch_size": 0},
-                )
+            with patch("gst_worker.translation.subprocess.run", return_value=result) as run:
+                try:
+                    translation.run_translation(
+                        {"subtitle_path": str(subtitle), "output_path": str(Path(tmp) / "Movie.zh.srt"), "target_code": "zh"},
+                        "",
+                        {"gst_batch_size": 500, "gst_retry_batch_size": retry_batch_size},
+                    )
+                finally:
+                    self.commands = [call.args[0] for call in run.call_args_list]
 
-    def test_content_error_that_stopped_gst_fails_even_after_an_earlier_503(self):
-        with self.assertRaisesRegex(RuntimeError, "upstream retry limit") as raised:
+    def test_content_error_that_stopped_gst_goes_to_the_queue_even_after_an_earlier_503(self):
+        with self.assertRaises(translation.UnusableOutputError) as raised:
             self.run_with_output(
                 "503 UNAVAILABLE. Model is overloaded. Pausing for 60 seconds...\n"
                 "Stopping script due to reaching 3 consecutive errors to prevent API quota waste. "
                 "Last error: Expected 300 lines, got 307."
             )
         self.assertNotIsInstance(raised.exception, translation.ProviderUnavailableError)
+
+    def test_empty_line_that_stopped_gst_retries_once_with_a_smaller_batch(self):
+        with self.assertRaises(translation.UnusableOutputError):
+            self.run_with_output(
+                "Stopping script due to reaching 3 consecutive errors to prevent API quota waste. "
+                "Last error: Gemini has returned an empty translation for line 130.",
+                retry_batch_size=300,
+            )
+        batch_sizes = [command[command.index("--batch-size") + 1] for command in self.commands]
+        self.assertEqual(batch_sizes, ["500", "300"])
+
+    def test_configuration_error_that_stopped_gst_fails_without_retries(self):
+        with self.assertRaisesRegex(RuntimeError, "configuration error") as raised:
+            self.run_with_output(
+                "Stopping script due to reaching 3 consecutive errors to prevent API quota waste. "
+                "Last error: 400 INVALID_ARGUMENT. API key not valid. Please pass a valid API key.",
+                retry_batch_size=300,
+            )
+        self.assertNotIsInstance(raised.exception, translation.UnusableOutputError)
+        self.assertEqual(len(self.commands), 1)
 
     def test_overload_retry_exhaustion_is_deferred(self):
         with self.assertRaises(translation.ProviderUnavailableError):
@@ -255,3 +288,87 @@ class ProcessJobModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContentRetryQueueTests(unittest.TestCase):
+    setUp = ModelFallbackQueueTests.setUp
+    enqueue = ModelFallbackQueueTests.enqueue
+    process = ModelFallbackQueueTests.process
+    job = ModelFallbackQueueTests.job
+
+    def unusable(self):
+        return translation.UnusableOutputError(
+            "gst failed with exit 130: Last error: Gemini has returned an empty translation for line 130."
+        )
+
+    def test_fallback_rejecting_content_continues_on_primary_at_once(self):
+        job_id = self.enqueue("movie")
+        path = Path(self.queue_dir) / "pending" / f"{job_id}.json"
+        path.write_text(json.dumps({**self.job("pending", job_id), "use_fallback_model": True}), encoding="utf-8")
+        used = []
+
+        def execute(job, update_status):
+            used.append(job["gst_model"])
+            if job["gst_model"] == FALLBACK:
+                raise self.unusable()
+            return "translated"
+
+        self.assertTrue(self.process(execute, 1000))
+        pending = self.job("pending", job_id)
+        self.assertNotIn("use_fallback_model", pending)
+        self.assertEqual(pending["content_tried_models"], [FALLBACK])
+        self.assertTrue(self.process(execute, 1000))
+
+        self.assertEqual(used, [FALLBACK, PRIMARY])
+        done = self.job("done", job_id)
+        for field in ("content_tried_models", "content_retry_count", "last_error"):
+            self.assertNotIn(field, done)
+
+    def test_unusable_output_on_every_model_backs_off_then_fails(self):
+        job_id = self.enqueue("movie")
+        used = []
+
+        def execute(job, update_status):
+            used.append(job["gst_model"])
+            raise self.unusable()
+
+        now = 1000
+        for retry, delay in enumerate((1800, 7200, 21600), start=1):
+            self.assertTrue(self.process(execute, now))
+            self.assertTrue(self.process(execute, now))
+            deferred = self.job("deferred", job_id)
+            self.assertEqual((deferred["retry_at"], deferred["content_retry_count"]), (now + delay, retry))
+            self.assertEqual(deferred["deferred_reason"], "unusable-output")
+            self.assertNotIn("use_fallback_model", deferred)
+            now += delay
+        self.assertTrue(self.process(execute, now))
+        self.assertTrue(self.process(execute, now))
+
+        self.assertEqual(used, [PRIMARY, FALLBACK] * 4)
+        error = (Path(self.queue_dir) / "failed" / f"{job_id}.error").read_text(encoding="utf-8")
+        self.assertIn("after 3 delayed retries", error)
+        self.assertIn("empty translation for line 130", error)
+
+    def test_unusable_output_does_not_hold_other_jobs(self):
+        first = self.enqueue("first", mtime=100)
+        second = self.enqueue("second", mtime=200)
+        execute = Mock(side_effect=[self.unusable(), "translated"])
+
+        self.assertTrue(self.process(execute, 1000, models=(PRIMARY,)))
+        self.assertTrue(self.process(execute, 1000, models=(PRIMARY,)))
+
+        self.assertTrue((Path(self.queue_dir) / "deferred" / f"{first}.json").exists())
+        self.assertTrue((Path(self.queue_dir) / "done" / f"{second}.json").exists())
+
+    def test_manual_retry_clears_content_retry_state(self):
+        job_id = self.enqueue("movie")
+        execute = Mock(side_effect=self.unusable())
+        now = 1000
+        while not (Path(self.queue_dir) / "failed" / f"{job_id}.json").exists():
+            self.assertTrue(self.process(execute, now))
+            now += 30_000
+        self.assertTrue(queue.retry_failed_job(self.queue_dir, job_id))
+        pending = self.job("pending", job_id)
+        for field in ("content_retry_count", "content_tried_models", "retry_at", "deferred_reason", "last_error"):
+            self.assertNotIn(field, pending)
+
